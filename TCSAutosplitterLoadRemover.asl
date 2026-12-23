@@ -1,5 +1,5 @@
 //Written by P53, Zac, and eroadhouse
-//Version 0.2.0 | Room Splitting Fixed
+//Version 0.3.0 | Reset Tool Integration
 
 state("LEGOStarWarsSaga")
 {
@@ -48,6 +48,12 @@ init{
     vars.inCantina = false;
     vars.steam = true;
     vars.roomPathChanged = false;
+
+    //Check if game is running
+    vars.gameRunning = true;
+    if (vars.restarting) {
+        vars.restartAttached = true;
+    }
 }
 
 startup
@@ -74,6 +80,46 @@ startup
     });
     timer.OnSplit += vars.splitActions;
 
+    //Read from reset tool with a 10s timeout limit
+    vars.restartTimeoutMs = 10000;
+    vars.restarting = false;
+    vars.restartAttached = false;
+    vars.restartId = 0;
+    vars.restartTimeout = null;
+    vars.gameRunning = false;
+    vars.resetTool = null;
+    vars.resetToolScan = new Stopwatch();
+    vars.timerActive = (Func<bool>)(() => timer.CurrentPhase == TimerPhase.Running || timer.CurrentPhase == TimerPhase.Paused);
+
+    vars.onRestart = (EventHandler)((s, e) => {
+        vars.restartId++;
+        int id = vars.restartId;
+        vars.restarting = true;
+        vars.restartAttached = false;
+        //Only pause during a run: a pause before the timer starts makes it start at 0.00, ignoring the offset
+        if (vars.timerActive()) timer.IsGameTimePaused = true;
+
+        if (vars.restartTimeout != null) vars.restartTimeout.Dispose();
+        vars.restartTimeout = new System.Threading.Timer((System.Threading.TimerCallback)(st => {
+            if (vars.restarting && vars.restartId == id) {
+                vars.restarting = false;
+                vars.restartAttached = false;
+                if (!vars.gameRunning) timer.IsGameTimePaused = false;
+            }
+        }), null, vars.restartTimeoutMs, System.Threading.Timeout.Infinite);
+    });
+}
+
+shutdown
+{
+    if (vars.restartTimeout != null) {
+        vars.restartTimeout.Dispose();
+        vars.restartTimeout = null;
+    }
+    if (vars.resetTool != null) {
+        try { vars.resetTool.GetType().GetEvent("RestartRequested").RemoveEventHandler(vars.resetTool, vars.onRestart); } catch { }
+        vars.resetTool = null;
+    }
 }
 
 split
@@ -193,8 +239,16 @@ start
 isLoading 
 {
 	//return true;
-    return ((current.gameReboot == 10000) || ((current.transition == 1) && (old.pause == 0) && (current.areaID != 66) && (current.inCrawl == 0)) 
+    bool gameLoading = ((current.gameReboot == 10000) || ((current.transition == 1) && (old.pause == 0) && (current.areaID != 66) && (current.inCrawl == 0))
 	|| (current.canskip == 0) || (current.room == 325 && old.wipe == 1 && current.wipe == 1 && vars.inCantina)) && (current.alttab != 0);
+
+    // TCS Reset Tool restart in progress: count it as loading until the relaunched game reports
+    // loading on its own, then hand back to the normal check above. (The timeout in startup also ends it.)
+    if (vars.restarting) {
+        if (!(vars.restartAttached && gameLoading)) return true;
+        vars.restarting = false;
+    }
+    return gameLoading;
 }
 
 reset
@@ -205,6 +259,30 @@ reset
 }
 
 update{
+    //Connect to TCS reset tool if it's running
+    if (!vars.resetToolScan.IsRunning || vars.resetToolScan.ElapsedMilliseconds > 1000) {
+        vars.resetToolScan.Restart();
+        try {
+            object found = null;
+            foreach (var c in timer.Layout.Components) {
+                if (c.ComponentName == "TCS Reset Tool") { found = c; break; }
+            }
+            if (!object.ReferenceEquals(found, vars.resetTool)) {
+                if (vars.resetTool != null) {
+                    try { vars.resetTool.GetType().GetEvent("RestartRequested").RemoveEventHandler(vars.resetTool, vars.onRestart); } catch { }
+                }
+                vars.resetTool = null;
+                if (found != null) {
+                    var ev = found.GetType().GetEvent("RestartRequested");
+                    if (ev != null) {
+                        ev.AddEventHandler(found, (Delegate)vars.onRestart);
+                        vars.resetTool = found;
+                    }
+                }
+            }
+        } catch { }
+    }
+
     if(current.roomPath != old.roomPath){
         vars.roomPathChanged = true;
     }
@@ -229,5 +307,7 @@ update{
 
 exit 
 {
-    timer.IsGameTimePaused = false;
+    //Pause timer if reset tool closed the game only (and only during a run)
+    vars.gameRunning = false;
+    timer.IsGameTimePaused = vars.restarting && vars.timerActive();
 }
