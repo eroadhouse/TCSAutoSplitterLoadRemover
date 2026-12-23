@@ -1,5 +1,5 @@
 //Written by P53, Zac, and eroadhouse
-//Version 0.3.0 | Reset Tool Integration
+//Version 0.3.1 | Reset Tool Integration + Timer Pause Fix
 
 state("LEGOStarWarsSaga")
 {
@@ -108,10 +108,18 @@ startup
             }
         }), null, vars.restartTimeoutMs, System.Threading.Timeout.Infinite);
     });
+
+    //Timer started while a reset is in progress: pause right away.
+    //This runs just after the start, so the pause keeps the start offset (pausing before the start would set it to 0.00)
+    vars.onTimerStart = (EventHandler)((s, e) => {
+        if (vars.restarting) timer.IsGameTimePaused = true;
+    });
+    timer.OnStart += vars.onTimerStart;
 }
 
 shutdown
 {
+    timer.OnStart -= vars.onTimerStart;
     if (vars.restartTimeout != null) {
         vars.restartTimeout.Dispose();
         vars.restartTimeout = null;
